@@ -17,7 +17,12 @@
  */
 
 import { correctedAverage, createTracker } from "../tracker.js";
-import { createIncrementalCounter, type IncrementalCounter } from "../tokenCounter.js";
+import type { ExactStreamCounter } from "../exactTokenizer.js";
+import {
+  createStreamCounter,
+  ensureTokenizerLoaded,
+  resolveTokenizerPath,
+} from "../exactTokenizer.js";
 import { createMetrics, type Calibration } from "./metrics.js";
 import {
   CLEANUP_INTERVAL_MS,
@@ -154,6 +159,12 @@ export interface V2MeterHooks {
   readonly initialCalibration?: Readonly<Record<string, Calibration>>;
   /** A model's calibration changed; persist it so the next session starts calibrated. */
   readonly onCalibrated?: (modelKey: string, calibration: Calibration) => void;
+  /**
+   * Count with the model's real tokenizer when its `tokenizers` map entry is
+   * configured. Only the TUI sets this: the server has no display and should
+   * not pay the ~140-180 MB per-model tokenizer cost.
+   */
+  readonly exactTokenizers?: boolean;
 }
 
 export interface V2Meter {
@@ -301,6 +312,9 @@ export function createMeter(config: Config, hooks?: V2MeterHooks): V2Meter {
         ? "code"
         : "heuristic";
 
+  const exactEnabled = hooks?.exactTokenizers === true;
+  /** Model attribution per assistant message, for tokenizer selection. */
+  const messageModels = new Map<string, Map<string, { providerID?: string; modelID?: string }>>();
   const sessions = new Map<string, SessionState>();
   const metrics = createMetrics({
     initial: hooks?.initialCalibration,
@@ -314,7 +328,7 @@ export function createMeter(config: Config, hooks?: V2MeterHooks): V2Meter {
    * 186k-character stream. Counters absorb each chunk once and never look back, which also
    * means the full response text is no longer retained in memory.
    */
-  const streamText = new Map<string, Map<string, IncrementalCounter>>();
+  const streamText = new Map<string, Map<string, ExactStreamCounter>>();
   const publishTimers = new Map<string, ReturnType<typeof setTimeout>>();
   /** Per session: fires when a live stream has gone quiet, to show its rate falling. */
   const stallTimers = new Map<string, ReturnType<typeof setTimeout>>();
@@ -391,8 +405,8 @@ export function createMeter(config: Config, hooks?: V2MeterHooks): V2Meter {
     setSnapshots(draft);
   }
 
-  function getStreamCache(sessionID: string): Map<string, IncrementalCounter> {
-    const cache = streamText.get(sessionID) ?? new Map<string, IncrementalCounter>();
+  function getStreamCache(sessionID: string): Map<string, ExactStreamCounter> {
+    const cache = streamText.get(sessionID) ?? new Map<string, ExactStreamCounter>();
     streamText.set(sessionID, cache);
     return cache;
   }
@@ -470,6 +484,7 @@ export function createMeter(config: Config, hooks?: V2MeterHooks): V2Meter {
     sessions.delete(sessionID);
     streamText.delete(sessionID);
     toolInputs.delete(sessionID);
+    messageModels.delete(sessionID);
     stepStartedAt.delete(sessionID);
   }
 
@@ -822,21 +837,29 @@ export function createMeter(config: Config, hooks?: V2MeterHooks): V2Meter {
    * counter keeps the running total instead, so the result matches counting the whole text
    * at once without ever re-reading it.
    */
+  function tokenizerPathFor(sessionID: string, messageID: string | undefined): string | undefined {
+    if (!exactEnabled || !messageID) {
+      return undefined;
+    }
+    const model = messageModels.get(sessionID)?.get(messageID);
+    return resolveTokenizerPath(config.tokenizers, model?.providerID, model?.modelID);
+  }
+
   function countDelta(
     sessionID: string,
     messageID: string,
     ordinal: number,
     kind: "text" | "reasoning",
     delta: string
-  ): number {
+  ): { added: number; exact: boolean } {
     const cache = getStreamCache(sessionID);
     const key = `${messageID}:${ordinal}:${kind}`;
     let counter = cache.get(key);
     if (!counter) {
-      counter = createIncrementalCounter(algorithm);
+      counter = createStreamCounter(tokenizerPathFor(sessionID, messageID), algorithm);
       cache.set(key, counter);
     }
-    return counter.add(delta);
+    return { added: counter.add(delta), exact: counter.exact };
   }
 
   /** Records tokens that arrived at `at` (host clock), rated over the gap since the last. */
@@ -870,11 +893,11 @@ export function createMeter(config: Config, hooks?: V2MeterHooks): V2Meter {
     if (kind === "reasoning") {
       getSessionState(sessionID).sawReasoning = true;
     }
-    const raw = countDelta(sessionID, assistantMessageID, ordinal, kind, delta);
+    const { added, exact } = countDelta(sessionID, assistantMessageID, ordinal, kind, delta);
     metrics.onFirstToken(sessionID, at);
-    // scale() applies the model's learned chars-per-token factor and carries the fractional
-    // remainder, so calibration never silently drops sub-token amounts.
-    recordTokens(sessionID, metrics.scale(sessionID, raw), at);
+    // Exact counts are already real tokens; only the heuristic needs the model's learned
+    // chars-per-token factor (which carries the fractional remainder).
+    recordTokens(sessionID, exact ? added : metrics.scale(sessionID, added), at);
   }
 
   function toolInputKey(event: { data: { assistantMessageID?: string; id: string } }): string {
@@ -918,11 +941,15 @@ export function createMeter(config: Config, hooks?: V2MeterHooks): V2Meter {
     const cache = getStreamCache(sessionID);
     let counter = cache.get(key);
     if (!counter) {
-      counter = createIncrementalCounter(algorithm);
+      counter = createStreamCounter(
+        tokenizerPathFor(sessionID, event.data.assistantMessageID),
+        algorithm
+      );
       cache.set(key, counter);
     }
     metrics.onFirstToken(sessionID, at);
-    recordTokens(sessionID, metrics.scale(sessionID, counter.add(added)), at);
+    const addedTokens = counter.add(added);
+    recordTokens(sessionID, counter.exact ? addedTokens : metrics.scale(sessionID, addedTokens), at);
   }
 
   function handleUsageUpdated(event: V2SessionUsageUpdated): void {
@@ -936,6 +963,19 @@ export function createMeter(config: Config, hooks?: V2MeterHooks): V2Meter {
 
   function handleStepStarted(event: V2SessionStepStarted): void {
     metrics.onStepStarted(event.data.sessionID, event.data.model, event.data.agent);
+    const model = event.data.model;
+    const models = messageModels.get(event.data.sessionID) ?? new Map<string, { providerID?: string; modelID?: string }>();
+    messageModels.set(event.data.sessionID, models);
+    models.set(event.data.assistantMessageID, {
+      providerID: model?.providerID,
+      modelID: model?.id,
+    });
+    // v2 publishes step.started with the first output, so the first part may still use the
+    // heuristic; loading now makes later parts exact. Never block the event path on it.
+    if (exactEnabled) {
+      const path = resolveTokenizerPath(config.tokenizers, model?.providerID, model?.id);
+      if (path) void ensureTokenizerLoaded(path);
+    }
     // Prefer the step's own start stamp: the event is published with the first output, so its
     // `created` would leave a whole-call delivery's generation time out of the window.
     const created = eventTime(event, Date.now());

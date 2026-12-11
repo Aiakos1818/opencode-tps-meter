@@ -705,6 +705,7 @@ export function setupTui(ctx: V2TuiContext): V2Cleanup | void {
     // Start uncalibrated; the meter learns again from the first settled step.
   }
   const meter = createMeter(config, {
+    exactTokenizers: true,
     onStepSettled: (measurement) => {
       try {
         ledger.record(measurement);
