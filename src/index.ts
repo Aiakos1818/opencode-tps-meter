@@ -19,7 +19,12 @@ import type {
 import { agentNameFromMessage } from "./agentName.js";
 import { correctedAverage, createTracker } from "./tracker.js";
 import { createUIManager } from "./ui.js";
-import { createTokenizer, createIncrementalCounter, type IncrementalCounter } from "./tokenCounter.js";
+import type { IncrementalCounter } from "./tokenCounter.js";
+import {
+  createStreamCounter,
+  ensureTokenizerLoaded,
+  resolveTokenizerPath,
+} from "./exactTokenizer.js";
 import { loadConfigSync, defaultConfig } from "./config.js";
 import { setupAuto as setupV2 } from "./v2/dispatch.js";
 import type { V2Cleanup, V2ServerContext, V2TuiContext } from "./v2/types.js";
@@ -235,6 +240,11 @@ function TpsMeterPlugin(
     string,
     Map<string, "user" | "assistant" | "system">
   >();
+  // Model attribution per message, for tokenizer selection on the toast path.
+  const messageModelCache = new Map<
+    string,
+    Map<string, { providerID?: string; modelID?: string }>
+  >();
   
   // Cache agent names per session (from message.updated events)
   // Key: sessionId, Value: agent name (e.g., "explore", "librarian", "build")
@@ -266,7 +276,17 @@ function TpsMeterPlugin(
       : resolvedConfig.fallbackTokenHeuristic === "chars_div_3"
         ? "code"
         : "heuristic";
-  const tokenizer = createTokenizer(tokenizerAlgorithm);
+  // Exact tokenizers only matter for the visible toast; keep the default
+  // (no toast) process off the 140-180 MB per-model tokenizer cost.
+  const exactTokenizers = resolvedConfig.toastFallback;
+
+  function tokenizerPathFor(sessionId: string, messageId: string): string | undefined {
+    if (!exactTokenizers) {
+      return undefined;
+    }
+    const model = messageModelCache.get(sessionId)?.get(messageId);
+    return resolveTokenizerPath(resolvedConfig.tokenizers, model?.providerID, model?.modelID);
+  }
 
   logger.info("[TpsMeter] Plugin initialized and ready");
 
@@ -571,6 +591,7 @@ function TpsMeterPlugin(
     partTextCache.clear();
     messageTokenCache.clear();
     messageRoleCache.clear();
+    messageModelCache.clear();
     sessionAgentNameCache.clear();
     messageAgentCache.clear();
     primarySessionId = null;
@@ -585,10 +606,6 @@ function TpsMeterPlugin(
     return sessionCache;
   }
 
-  function countTokenDifference(previousText: string, nextText: string): number {
-    return Math.max(0, tokenizer.count(nextText) - tokenizer.count(previousText));
-  }
-
   function rememberDeltaText(sessionId: string, messageId: string, partId: string, delta: string): number {
     const sessionCache = getPartTextCache(sessionId);
 
@@ -601,7 +618,7 @@ function TpsMeterPlugin(
     const liveKey = `${messageId}:${partId}:live`;
     let counter = sessionCache.get(liveKey);
     if (typeof counter === "string" || counter === undefined) {
-      counter = createIncrementalCounter(tokenizerAlgorithm);
+      counter = createStreamCounter(tokenizerPathFor(sessionId, messageId), tokenizerAlgorithm);
       sessionCache.set(liveKey, counter);
     }
     return counter.add(delta);
@@ -668,9 +685,18 @@ function handleMessagePartUpdated(event: MessageEvent): void {
     const cacheKey = `${part.messageID}:${part.id}:${part.type}`;
     const cached = sessionCache.get(cacheKey);
     const previousText = typeof cached === "string" ? cached : "";
-    tokenCount = partText.startsWith(previousText)
-      ? countTokenDifference(previousText, partText)
-      : tokenizer.count(partText);
+    const counterKey = `${cacheKey}:exact`;
+    let counter = sessionCache.get(counterKey) as IncrementalCounter | undefined;
+    if (typeof counter === "string" || counter === undefined) {
+      counter = createStreamCounter(tokenizerPathFor(sessionId, messageId), tokenizerAlgorithm);
+      sessionCache.set(counterKey, counter);
+    }
+    if (previousText.length > 0 && partText.startsWith(previousText)) {
+      tokenCount = counter.add(partText.slice(previousText.length));
+    } else {
+      counter.reset();
+      tokenCount = counter.add(partText);
+    }
     sessionCache.set(cacheKey, partText);
   } else {
     tokenCount = rememberDeltaText(sessionId, messageId, partId || "delta", delta);
@@ -759,6 +785,15 @@ function handleMessagePartUpdated(event: MessageEvent): void {
     const roleCache = messageRoleCache.get(info.sessionID) || new Map();
     messageRoleCache.set(info.sessionID, roleCache);
     roleCache.set(info.id, info.role);
+
+    // Remember the model and start loading its tokenizer before the first delta.
+    if (info.role === "assistant" && (info.providerID || info.modelID)) {
+      const models = messageModelCache.get(info.sessionID) ?? new Map<string, { providerID?: string; modelID?: string }>();
+      messageModelCache.set(info.sessionID, models);
+      models.set(info.id, { providerID: info.providerID, modelID: info.modelID });
+      const path = resolveTokenizerPath(resolvedConfig.tokenizers, info.providerID, info.modelID);
+      if (path) void ensureTokenizerLoaded(path);
+    }
 
     // Cache agent name for this MESSAGE (primary source for agent identification).
     // Shared with the v1 TUI footer so both label a session identically.
@@ -874,6 +909,7 @@ function handleMessagePartUpdated(event: MessageEvent): void {
     partTextCache.delete(sessionId);
     messageTokenCache.delete(sessionId);
     messageRoleCache.delete(sessionId);
+    messageModelCache.delete(sessionId);
     sessionAgentNameCache.delete(sessionId);
 
     // If no more active sessions, clean up UI
