@@ -2,7 +2,12 @@ import type { TuiPlugin, TuiPluginApi, TuiPluginModule } from "@opencode-ai/plug
 import { createEffect, createMemo, createSignal, onCleanup, Show } from "solid-js";
 import { agentNameFromMessage } from "./agentName.js";
 import { correctedAverage, createTracker } from "./tracker.js";
-import { createTokenizer, createIncrementalCounter, type IncrementalCounter } from "./tokenCounter.js";
+import type { IncrementalCounter } from "./tokenCounter.js";
+import {
+  createStreamCounter,
+  ensureTokenizerLoaded,
+  resolveTokenizerPath,
+} from "./exactTokenizer.js";
 import { defaultConfig, loadConfigSync } from "./config.js";
 import {
   AGGREGATE_TICK_INTERVAL_MS,
@@ -229,7 +234,6 @@ const tui: TuiPlugin = async (api) => {
       : config.fallbackTokenHeuristic === "chars_div_3"
         ? "code"
         : "heuristic";
-  const tokenizer = createTokenizer(tokenizerAlgorithm);
   const [snapshots, setSnapshots] = createSignal(new Map<string, TuiSnapshot>());
   const sessions = new Map<string, SessionState>();
   // Session-scoped, so it survives resetSession and the reading stays on screen across steps.
@@ -247,6 +251,8 @@ const tui: TuiPlugin = async (api) => {
   // difference and re-counting the whole string per delta is O(total).
   const partTextCache = new Map<string, Map<string, string | IncrementalCounter>>();
   const messageRoles = new Map<string, Map<string, Role>>();
+  // Model attribution per message, so a delta is counted with that message's tokenizer.
+  const messageModels = new Map<string, Map<string, { providerID?: string; modelID?: string }>>();
   const publishTimers = new Map<string, ReturnType<typeof setTimeout>>();
   /** Per session: fires when a live stream has gone quiet, to show its rate falling. */
   const stallTimers = new Map<string, ReturnType<typeof setTimeout>>();
@@ -642,6 +648,7 @@ const tui: TuiPlugin = async (api) => {
     sessions.delete(sessionId);
     partTextCache.delete(sessionId);
     messageRoles.delete(sessionId);
+    messageModels.delete(sessionId);
   }
 
   function clearActiveSnapshot(sessionId: string): void {
@@ -684,8 +691,9 @@ const tui: TuiPlugin = async (api) => {
     );
   }
 
-  function countTokenDifference(previousText: string, nextText: string): number {
-    return Math.max(0, tokenizer.count(nextText) - tokenizer.count(previousText));
+  function tokenizerPathFor(sessionId: string, messageId: string): string | undefined {
+    const model = messageModels.get(sessionId)?.get(messageId);
+    return resolveTokenizerPath(config.tokenizers, model?.providerID, model?.modelID);
   }
 
   function rememberDeltaText(sessionId: string, messageId: string, partId: string, delta: string): number {
@@ -700,7 +708,7 @@ const tui: TuiPlugin = async (api) => {
     const liveKey = `${messageId}:${partId}:live`;
     let counter = cache.get(liveKey);
     if (typeof counter === "string" || counter === undefined) {
-      counter = createIncrementalCounter(tokenizerAlgorithm);
+      counter = createStreamCounter(tokenizerPathFor(sessionId, messageId), tokenizerAlgorithm);
       cache.set(liveKey, counter);
     }
     return counter.add(delta);
@@ -770,6 +778,16 @@ const tui: TuiPlugin = async (api) => {
     const roleCache = messageRoles.get(sessionId) ?? new Map<string, Role>();
     messageRoles.set(sessionId, roleCache);
     roleCache.set(info.id, info.role);
+
+    // Remember the model so the message's deltas use its tokenizer, and start
+    // loading that tokenizer now: message.updated lands before the first delta.
+    if (info.role === "assistant" && (info.providerID || info.modelID)) {
+      const models = messageModels.get(sessionId) ?? new Map<string, { providerID?: string; modelID?: string }>();
+      messageModels.set(sessionId, models);
+      models.set(info.id, { providerID: info.providerID, modelID: info.modelID });
+      const path = resolveTokenizerPath(config.tokenizers, info.providerID, info.modelID);
+      if (path) void ensureTokenizerLoaded(path);
+    }
 
     // Subagent sessions announce their agent through message payloads; parts never carry
     // it. User messages name the agent that owns the session, assistant messages carry
@@ -879,9 +897,22 @@ const tui: TuiPlugin = async (api) => {
     const cached = sessionCache.get(cacheKey);
     const previousText = typeof cached === "string" ? cached : "";
     if (shouldTrackText(event.properties.sessionID, part.messageID, text)) {
-      const tokenCount = text.startsWith(previousText)
-        ? countTokenDifference(previousText, text)
-        : tokenizer.count(text);
+      const counterKey = `${cacheKey}:exact`;
+      let counter = sessionCache.get(counterKey) as IncrementalCounter | undefined;
+      if (typeof counter === "string" || counter === undefined) {
+        counter = createStreamCounter(
+          tokenizerPathFor(event.properties.sessionID, part.messageID),
+          tokenizerAlgorithm
+        );
+        sessionCache.set(counterKey, counter);
+      }
+      let tokenCount: number;
+      if (previousText.length > 0 && text.startsWith(previousText)) {
+        tokenCount = counter.add(text.slice(previousText.length));
+      } else {
+        counter.reset();
+        tokenCount = counter.add(text);
+      }
       sessionCache.set(cacheKey, text);
       if (recordTokenCount(event.properties.sessionID, tokenCount) && part.type === "reasoning") {
         getSessionState(event.properties.sessionID).sawReasoning = true;
