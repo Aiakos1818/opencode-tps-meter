@@ -266,11 +266,33 @@ Create `.opencode/tps-meter.json` in your project root:
   "format": "compact",
   "minVisibleTPS": 0,
   "fallbackTokenHeuristic": "chars_div_4",
+  "tokenizers": {},
   "enableColorCoding": false,
   "slowTpsThreshold": 10,
   "fastTpsThreshold": 50
 }
 ```
+
+### Exact tokenizers
+
+Map a model to its HuggingFace `tokenizer.json` to make the live TPS count real
+tokens instead of the character heuristic. Keys are `providerID/modelID`, a bare
+`modelID`, or a case-insensitive model-ID suffix. Relative paths resolve against
+the config file that declared them.
+
+```json
+{
+  "tokenizers": {
+    "citos/deepseek-v4-flash": "D:/Tools/deepseek_v4_tokenizer/deepseek_v4_tokenizer/tokenizer.json",
+    "local-qwen3.8-27b/qwen3.8-27b": "D:/Tools/tokenizers/qwen3.8/tokenizer.json",
+    "local-qwen3.8-flash-next/qwen3.8-flash-next": "D:/Tools/tokenizers/qwen3.8/tokenizer.json",
+    "local-qwen4-35b-a3b/qwen4-35b-a3b": "D:/Tools/tokenizers/qwen3.8/tokenizer.json"
+  }
+}
+```
+
+A model without a mapping keeps the heuristic. The first use of a model loads
+its tokenizer lazily (~0.2-0.4 s and 140-180 MB RSS) in the TUI process only.
 
 #### Enable Time Display
 
