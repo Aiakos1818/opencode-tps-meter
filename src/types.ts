@@ -52,6 +52,12 @@ export interface Config {
   /** Fallback token counting heuristic when tokenizer unavailable (default: 'chars_div_4') */
   fallbackTokenHeuristic: 'chars_div_4' | 'chars_div_3' | 'words_div_0_75';
 
+  /**
+   * Per-model tokenizer map: `providerID/modelID`, bare `modelID`, or a
+   * case-insensitive model-ID suffix -> absolute path to a `tokenizer.json`.
+   */
+  tokenizers: Record<string, string>;
+
   /** Enable TPS-based color coding for visual feedback (default: false) */
   enableColorCoding: boolean;
 
@@ -258,6 +264,8 @@ export interface MessageEvent {
     info?: {
       id: string;
       sessionID: string;
+      providerID?: string;
+      modelID?: string;
       role: "user" | "assistant" | "system";
       time?: { created: number; completed?: number };
       tokens?: {

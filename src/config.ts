@@ -42,6 +42,7 @@ export const defaultConfig: Config = {
   format: "compact",
   minVisibleTPS: 0,
   fallbackTokenHeuristic: "chars_div_4",
+  tokenizers: {},
   enableColorCoding: false,
   slowTpsThreshold: DEFAULT_SLOW_TPS_THRESHOLD,
   fastTpsThreshold: DEFAULT_FAST_TPS_THRESHOLD,
@@ -76,6 +77,46 @@ function isNumber(value: unknown): value is number {
  */
 function isString(value: unknown): value is string {
   return typeof value === "string";
+}
+
+/**
+ * Validates that a value is a model -> tokenizer-path map.
+ *
+ * @param {unknown} value - Value to check
+ * @returns {boolean} - Whether the value is a string-valued object
+ */
+function isTokenizers(value: unknown): value is Record<string, string> {
+  if (typeof value !== "object" || value === null || Array.isArray(value)) {
+    return false;
+  }
+  return Object.values(value as Record<string, unknown>).every(
+    (entry) => typeof entry === "string"
+  );
+}
+
+/**
+ * Normalizes a `tokenizers` map, resolving each relative path against the
+ * config file that declared it.
+ *
+ * @param {unknown} value - Raw map from a config source
+ * @param {string} baseDir - Directory of the source file
+ * @returns {Record<string, string>} - Absolute-path map, invalid entries dropped
+ */
+export function parseTokenizers(
+  value: unknown,
+  baseDir: string
+): Record<string, string> {
+  const out: Record<string, string> = {};
+  if (typeof value !== "object" || value === null || Array.isArray(value)) {
+    return out;
+  }
+  for (const [key, raw] of Object.entries(value as Record<string, unknown>)) {
+    if (key.length === 0 || typeof raw !== "string" || raw.length === 0) {
+      continue;
+    }
+    out[key] = path.resolve(baseDir, raw);
+  }
+  return out;
 }
 
 /**
@@ -168,6 +209,9 @@ function mergeConfig(partial: Partial<Config>, defaults: Config): Config {
       )
         ? partial.fallbackTokenHeuristic
         : defaults.fallbackTokenHeuristic,
+    tokenizers: isTokenizers(partial.tokenizers)
+      ? partial.tokenizers
+      : defaults.tokenizers,
     enableColorCoding: isBoolean(partial.enableColorCoding)
       ? partial.enableColorCoding
       : defaults.enableColorCoding,
@@ -333,6 +377,29 @@ function loadEnvConfig(): Partial<Config> {
  *   // Initialize plugin
  * }
  */
+/**
+ * Merges one config source into the accumulator. `tokenizers` is merged
+ * key-by-key (later sources win) instead of replacing the whole map, and its
+ * relative paths are resolved against the source file that declared them.
+ */
+function applySource(
+  merged: Partial<Config>,
+  source: Partial<Config> | null,
+  baseDir: string
+): void {
+  if (!source) {
+    return;
+  }
+  const { tokenizers, ...rest } = source;
+  Object.assign(merged, rest);
+  if (tokenizers !== undefined) {
+    merged.tokenizers = {
+      ...(merged.tokenizers ?? {}),
+      ...parseTokenizers(tokenizers, baseDir),
+    };
+  }
+}
+
 export function loadConfigSync(overrides?: Partial<Config>): Config {
   let mergedConfig: Partial<Config> = {};
 
@@ -343,9 +410,7 @@ export function loadConfigSync(overrides?: Partial<Config>): Config {
     "tps-meter.json"
   );
   const projectConfig = loadConfigFile(projectConfigPath);
-  if (projectConfig) {
-    mergedConfig = { ...mergedConfig, ...projectConfig };
-  }
+  applySource(mergedConfig, projectConfig, path.dirname(projectConfigPath));
 
   // Priority 2: Global config (~/.config/opencode/tps-meter.json)
   const homeDir = os.homedir();
@@ -356,19 +421,15 @@ export function loadConfigSync(overrides?: Partial<Config>): Config {
     "tps-meter.json"
   );
   const globalConfig = loadConfigFile(globalConfigPath);
-  if (globalConfig) {
-    mergedConfig = { ...mergedConfig, ...globalConfig };
-  }
+  applySource(mergedConfig, globalConfig, path.dirname(globalConfigPath));
 
   // Priority 3: Environment variables (override config files)
   const envConfig = loadEnvConfig();
-  mergedConfig = { ...mergedConfig, ...envConfig };
+  applySource(mergedConfig, envConfig, process.cwd());
 
   // Priority 4: Inline overrides. On v2 these are the plugin's `options` from
   // opencode.json; v1 has no equivalent and passes nothing.
-  if (overrides) {
-    mergedConfig = { ...mergedConfig, ...overrides };
-  }
+  applySource(mergedConfig, overrides ?? null, process.cwd());
 
   // Merge with defaults and return
   return mergeConfig(mergedConfig, defaultConfig);
