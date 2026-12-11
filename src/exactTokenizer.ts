@@ -89,38 +89,52 @@ function startsWithIds(ids: number[], prefix: number[]): boolean {
  * to bind a real encoder to.
  */
 export function createExactCounter(
-  encode: (text: string) => number[]
+  encode: (text: string) => number[],
+  fallback: TokenizerAlgorithm = "heuristic"
 ): IncrementalCounter {
   let committed = 0;
   let buffer = "";
   let total = 0;
+  /** Set once the encoder throws; every later delta uses the heuristic. */
+  let fallbackCounter: IncrementalCounter | null = null;
 
   return {
     add(delta: string): number {
+      if (fallbackCounter) {
+        return fallbackCounter.add(delta);
+      }
       if (!delta) {
         return 0;
       }
       const previous = total;
       buffer += delta;
 
-      let ids = encode(buffer);
-      total = committed + ids.length;
+      try {
+        const ids = encode(buffer);
+        total = committed + ids.length;
 
-      if (buffer.length > COMMIT_THRESHOLD) {
-        const cut = buffer.length - COMMIT_TAIL;
-        const prefixIds = encode(buffer.slice(0, cut));
-        if (startsWithIds(ids, prefixIds)) {
-          committed += prefixIds.length;
-          buffer = buffer.slice(cut);
-          total = committed + encode(buffer).length;
+        if (buffer.length > COMMIT_THRESHOLD) {
+          const cut = buffer.length - COMMIT_TAIL;
+          const prefixIds = encode(buffer.slice(0, cut));
+          if (startsWithIds(ids, prefixIds)) {
+            committed += prefixIds.length;
+            buffer = buffer.slice(cut);
+            total = committed + encode(buffer).length;
+          }
         }
+      } catch {
+        // A third-party tokenizer must never throw into the host's event
+        // dispatch (that corrupts the TUI). Degrade this part to the heuristic.
+        fallbackCounter = createIncrementalCounter(fallback);
+        return fallbackCounter.add(delta);
       }
 
       const added = total - previous;
       return added > 0 ? added : 0;
     },
-    total: () => total,
+    total: () => (fallbackCounter ? fallbackCounter.total() : total),
     reset() {
+      fallbackCounter = null;
       committed = 0;
       buffer = "";
       total = 0;
@@ -188,7 +202,7 @@ export function createStreamCounter(
   if (file) {
     const entry = registry.get(file);
     if (entry?.status === "ready" && entry.encode) {
-      return { ...createExactCounter(entry.encode), exact: true };
+      return { ...createExactCounter(entry.encode, fallback), exact: true };
     }
     if (!entry) {
       void ensureTokenizerLoaded(file);

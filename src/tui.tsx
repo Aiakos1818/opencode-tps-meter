@@ -51,6 +51,12 @@ interface SessionState {
   inputTokens: number;
 }
 
+/** Per-part streaming state: the text seen so far and the one counter that owns it. */
+interface PartCountState {
+  text: string;
+  counter: IncrementalCounter;
+}
+
 interface TuiSnapshot {
   sessionId: string;
   instantTps: number;
@@ -246,10 +252,9 @@ const tui: TuiPlugin = async (api) => {
   // maps above once a session goes quiet.
   const cacheAccountingSeenAt = new Map<string, number>();
   let lastCacheSweepAt = 0;
-  // Part-type keys hold accumulated TEXT (the full-part path diffs against it); the `:live`
-  // key holds an incremental counter, since it was only ever read to compute a token
-  // difference and re-counting the whole string per delta is O(total).
-  const partTextCache = new Map<string, Map<string, string | IncrementalCounter>>();
+  // One state per part: accumulated text plus the single counter that owns it. Deltas and
+  // full-part updates both feed that counter, so the same characters are never counted twice.
+  const partTextCache = new Map<string, Map<string, PartCountState>>();
   const messageRoles = new Map<string, Map<string, Role>>();
   // Model attribution per message, so a delta is counted with that message's tokenizer.
   const messageModels = new Map<string, Map<string, { providerID?: string; modelID?: string }>>();
@@ -360,11 +365,25 @@ const tui: TuiPlugin = async (api) => {
     return status ? status.type !== "idle" : undefined;
   }
 
-  function getPartTextCache(sessionId: string): Map<string, string | IncrementalCounter> {
-    const cache =
-      partTextCache.get(sessionId) ?? new Map<string, string | IncrementalCounter>();
+  function getPartTextCache(sessionId: string): Map<string, PartCountState> {
+    const cache = partTextCache.get(sessionId) ?? new Map<string, PartCountState>();
     partTextCache.set(sessionId, cache);
     return cache;
+  }
+
+  /** One state per part: the accumulated text and the single counter that owns it. */
+  function getOrCreatePartState(sessionId: string, messageId: string, partId: string): PartCountState {
+    const cache = getPartTextCache(sessionId);
+    const key = `${messageId}:${partId}`;
+    let state = cache.get(key);
+    if (!state) {
+      state = {
+        text: "",
+        counter: createStreamCounter(tokenizerPathFor(sessionId, messageId), tokenizerAlgorithm),
+      };
+      cache.set(key, state);
+    }
+    return state;
   }
 
   function getSessionState(sessionId: string): SessionState {
@@ -697,21 +716,9 @@ const tui: TuiPlugin = async (api) => {
   }
 
   function rememberDeltaText(sessionId: string, messageId: string, partId: string, delta: string): number {
-    const cache = getPartTextCache(sessionId);
-
-    for (const partType of COUNTABLE_PART_TYPES) {
-      const key = `${messageId}:${partId}:${partType}`;
-      const existing = cache.get(key);
-      cache.set(key, `${typeof existing === "string" ? existing : ""}${delta}`);
-    }
-
-    const liveKey = `${messageId}:${partId}:live`;
-    let counter = cache.get(liveKey);
-    if (typeof counter === "string" || counter === undefined) {
-      counter = createStreamCounter(tokenizerPathFor(sessionId, messageId), tokenizerAlgorithm);
-      cache.set(liveKey, counter);
-    }
-    return counter.add(delta);
+    const state = getOrCreatePartState(sessionId, messageId, partId);
+    state.text += delta;
+    return state.counter.add(delta);
   }
 
   function shouldTrackText(sessionId: string, messageId: string, text: string): boolean {
@@ -891,29 +898,16 @@ const tui: TuiPlugin = async (api) => {
       }
     })();
 
-    const sessionCache = getPartTextCache(event.properties.sessionID);
-
-    const cacheKey = `${part.messageID}:${part.id}:${part.type}`;
-    const cached = sessionCache.get(cacheKey);
-    const previousText = typeof cached === "string" ? cached : "";
     if (shouldTrackText(event.properties.sessionID, part.messageID, text)) {
-      const counterKey = `${cacheKey}:exact`;
-      let counter = sessionCache.get(counterKey) as IncrementalCounter | undefined;
-      if (typeof counter === "string" || counter === undefined) {
-        counter = createStreamCounter(
-          tokenizerPathFor(event.properties.sessionID, part.messageID),
-          tokenizerAlgorithm
-        );
-        sessionCache.set(counterKey, counter);
-      }
+      const state = getOrCreatePartState(event.properties.sessionID, part.messageID, part.id);
       let tokenCount: number;
-      if (previousText.length > 0 && text.startsWith(previousText)) {
-        tokenCount = counter.add(text.slice(previousText.length));
+      if (state.text.length > 0 && text.startsWith(state.text)) {
+        tokenCount = state.counter.add(text.slice(state.text.length));
       } else {
-        counter.reset();
-        tokenCount = counter.add(text);
+        state.counter.reset();
+        tokenCount = state.counter.add(text);
       }
-      sessionCache.set(cacheKey, text);
+      state.text = text;
       if (recordTokenCount(event.properties.sessionID, tokenCount) && part.type === "reasoning") {
         getSessionState(event.properties.sessionID).sawReasoning = true;
       }

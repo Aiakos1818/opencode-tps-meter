@@ -289,6 +289,93 @@ describe("TUI plugin", () => {
     expect(frame).not.toContain("2 tok");
   });
 
+  it("counts an advancing full-part update and later deltas as one stream", async () => {
+    const { handlers, slotPlugin, testRender, theme } = await createHarness();
+
+    const messageUpdated = handlers.get("message.updated");
+    const partDelta = handlers.get("message.part.delta");
+    const partUpdated = handlers.get("message.part.updated");
+    if (!messageUpdated || !partDelta || !partUpdated) {
+      throw new Error("required TUI handlers were not registered");
+    }
+
+    const createdAt = Date.now();
+    const completedAt = createdAt + 10_000;
+    const emitInfo = (completed: boolean) =>
+      messageUpdated({
+        type: "message.updated",
+        properties: {
+          sessionID: "session-advance",
+          info: {
+            id: "message-advance",
+            sessionID: "session-advance",
+            role: "assistant",
+            time: completed ? { created: createdAt, completed: completedAt } : { created: createdAt },
+            parentID: "parent-1",
+            modelID: "model",
+            providerID: "provider",
+            mode: "chat",
+            agent: "build",
+            path: { cwd: ".", root: "." },
+            cost: 0,
+            tokens: { input: 0, output: 0, reasoning: 0, cache: { read: 0, write: 0 } },
+            ...(completed ? { finish: "stop" } : {}),
+          },
+        },
+      });
+
+    emitInfo(false);
+    partDelta({
+      type: "message.part.delta",
+      properties: {
+        sessionID: "session-advance",
+        messageID: "message-advance",
+        partID: "part-1",
+        field: "text",
+        delta: "a",
+      },
+    });
+    partUpdated({
+      type: "message.part.updated",
+      properties: {
+        sessionID: "session-advance",
+        time: completedAt,
+        part: {
+          id: "part-1",
+          sessionID: "session-advance",
+          messageID: "message-advance",
+          type: "text",
+          text: "abcdef",
+        },
+      },
+    });
+    partDelta({
+      type: "message.part.delta",
+      properties: {
+        sessionID: "session-advance",
+        messageID: "message-advance",
+        partID: "part-1",
+        field: "text",
+        delta: "g",
+      },
+    });
+    emitInfo(true);
+
+    const slot = slotPlugin?.slots.session_prompt_right;
+    if (!slot) {
+      throw new Error("session_prompt_right slot was not registered");
+    }
+
+    const setup = await testRender(() => slot({ theme }, { session_id: "session-advance" }), { width: 80, height: 5 });
+    await setup.flush();
+    const frame = setup.captureCharFrame();
+
+    // ceil(7 / 4) = 2; the old two-counter path counted the "bcdef" gap on top
+    // of the delta counter and read 3.
+    expect(frame).toContain("2 tok");
+    expect(frame).not.toContain("3 tok");
+  });
+
   it("does not double count a repeated completed message's cache usage", async () => {
     const { handlers, slotPlugin, testRender, theme } = await createHarness();
 

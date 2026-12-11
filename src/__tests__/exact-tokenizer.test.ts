@@ -76,3 +76,18 @@ describe("loader", () => {
     expect(createStreamCounter("/definitely/missing/tokenizer.json", "heuristic").exact).toBe(false);
   });
 });
+
+describe("encoder failure", () => {
+  it("degrades instead of throwing when the encoder fails", () => {
+    let calls = 0;
+    const flaky = (text: string): number[] => {
+      calls++;
+      if (calls > 1) throw new Error("boom");
+      return text.length === 0 ? [] : text.split("").map(() => 1);
+    };
+    const counter = createExactCounter(flaky, "heuristic");
+    expect(() => counter.add("abcd")).not.toThrow();
+    expect(() => counter.add("efgh")).not.toThrow();
+    expect(counter.total()).toBeGreaterThan(0);
+  });
+});

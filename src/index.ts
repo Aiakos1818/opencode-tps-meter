@@ -222,19 +222,20 @@ function TpsMeterPlugin(
     messageTrackers: Map<string, MessageTrackerState>;
   }
 
+  /** Per-part streaming state: the text seen so far and the one counter that owns it. */
+  interface PartCountState {
+    text: string;
+    counter: IncrementalCounter;
+  }
+
   const sessionTrackers = new Map<string, SessionTrackingState>();
   /**
-   * Per-part stream state.
+   * Per-part stream state: accumulated text plus the single counter that owns it.
    *
-   * Part-type keys hold accumulated TEXT, because the `message.part.updated` path diffs a
-   * full part against what deltas already counted. The `:live` key instead holds an
-   * incremental counter: it was only ever read to compute a token difference, and doing that
-   * by re-counting the whole accumulated string is O(total) per delta — 1.6s of blocking work
-   * across a 62k-character response under the word heuristic.
-   *
-   * Both live in one map so the existing prefix-based cleanup collects them together.
+   * Deltas and full `message.part.updated` snapshots both feed that counter, so a character
+   * is never counted twice and re-counting the whole string per delta stays O(delta).
    */
-  const partTextCache = new Map<string, Map<string, string | IncrementalCounter>>();
+  const partTextCache = new Map<string, Map<string, PartCountState>>();
   const messageTokenCache = new Map<string, Map<string, number>>();
   const messageRoleCache = new Map<
     string,
@@ -599,29 +600,30 @@ function TpsMeterPlugin(
     ui.clear();
   }
 
-  function getPartTextCache(sessionId: string): Map<string, string | IncrementalCounter> {
-    const sessionCache =
-      partTextCache.get(sessionId) || new Map<string, string | IncrementalCounter>();
+  function getPartTextCache(sessionId: string): Map<string, PartCountState> {
+    const sessionCache = partTextCache.get(sessionId) || new Map<string, PartCountState>();
     partTextCache.set(sessionId, sessionCache);
     return sessionCache;
   }
 
-  function rememberDeltaText(sessionId: string, messageId: string, partId: string, delta: string): number {
+  function getOrCreatePartState(sessionId: string, messageId: string, partId: string): PartCountState {
     const sessionCache = getPartTextCache(sessionId);
-
-    for (const partType of COUNTABLE_PART_TYPES) {
-      const key = `${messageId}:${partId}:${partType}`;
-      const existing = sessionCache.get(key);
-      sessionCache.set(key, `${typeof existing === "string" ? existing : ""}${delta}`);
+    const key = `${messageId}:${partId}`;
+    let state = sessionCache.get(key);
+    if (!state) {
+      state = {
+        text: "",
+        counter: createStreamCounter(tokenizerPathFor(sessionId, messageId), tokenizerAlgorithm),
+      };
+      sessionCache.set(key, state);
     }
+    return state;
+  }
 
-    const liveKey = `${messageId}:${partId}:live`;
-    let counter = sessionCache.get(liveKey);
-    if (typeof counter === "string" || counter === undefined) {
-      counter = createStreamCounter(tokenizerPathFor(sessionId, messageId), tokenizerAlgorithm);
-      sessionCache.set(liveKey, counter);
-    }
-    return counter.add(delta);
+  function rememberDeltaText(sessionId: string, messageId: string, partId: string, delta: string): number {
+    const state = getOrCreatePartState(sessionId, messageId, partId);
+    state.text += delta;
+    return state.counter.add(delta);
   }
 
 /**
@@ -681,23 +683,14 @@ function handleMessagePartUpdated(event: MessageEvent): void {
 
   let tokenCount: number;
   if (part && !event.properties.delta && partText !== undefined) {
-    const sessionCache = getPartTextCache(sessionId);
-    const cacheKey = `${part.messageID}:${part.id}:${part.type}`;
-    const cached = sessionCache.get(cacheKey);
-    const previousText = typeof cached === "string" ? cached : "";
-    const counterKey = `${cacheKey}:exact`;
-    let counter = sessionCache.get(counterKey) as IncrementalCounter | undefined;
-    if (typeof counter === "string" || counter === undefined) {
-      counter = createStreamCounter(tokenizerPathFor(sessionId, messageId), tokenizerAlgorithm);
-      sessionCache.set(counterKey, counter);
-    }
-    if (previousText.length > 0 && partText.startsWith(previousText)) {
-      tokenCount = counter.add(partText.slice(previousText.length));
+    const state = getOrCreatePartState(sessionId, part.messageID, part.id);
+    if (state.text.length > 0 && partText.startsWith(state.text)) {
+      tokenCount = state.counter.add(partText.slice(state.text.length));
     } else {
-      counter.reset();
-      tokenCount = counter.add(partText);
+      state.counter.reset();
+      tokenCount = state.counter.add(partText);
     }
-    sessionCache.set(cacheKey, partText);
+    state.text = partText;
   } else {
     tokenCount = rememberDeltaText(sessionId, messageId, partId || "delta", delta);
   }
@@ -791,7 +784,9 @@ function handleMessagePartUpdated(event: MessageEvent): void {
       const models = messageModelCache.get(info.sessionID) ?? new Map<string, { providerID?: string; modelID?: string }>();
       messageModelCache.set(info.sessionID, models);
       models.set(info.id, { providerID: info.providerID, modelID: info.modelID });
-      const path = resolveTokenizerPath(resolvedConfig.tokenizers, info.providerID, info.modelID);
+      // tokenizerPathFor is gated on toastFallback, so the default (no toast)
+      // process never pays the tokenizer's memory cost.
+      const path = tokenizerPathFor(info.sessionID, info.id);
       if (path) void ensureTokenizerLoaded(path);
     }
 
