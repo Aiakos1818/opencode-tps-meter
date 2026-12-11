@@ -1,11 +1,26 @@
 {
   "name": "opencode-tps-meter",
   "version": "0.4.2",
-  "description": "Live tokens-per-second meter for OpenCode (v1 and v2)",
-  "type": "module",
+  "repository": {
+    "type": "git",
+    "url": "https://github.com/ChiR24/opencode-tps-meter.git"
+  },
   "main": "./dist/index.js",
   "module": "./dist/index.mjs",
-  "types": "./dist/index.d.ts",
+  "devDependencies": {
+    "@huggingface/tokenizers": "0.2.0",
+    "@opencode-ai/plugin": "^1.15.13",
+    "@opentui/core": "^0.3.0",
+    "@opentui/solid": "^0.3.0",
+    "@types/node": "^20.0.0",
+    "solid-js": "1.9.12",
+    "typescript": "^5.0.0"
+  },
+  "peerDependencies": {
+    "@opencode-ai/plugin": ">=1.15.13",
+    "@opentui/solid": "*",
+    "solid-js": ">=1.9.0"
+  },
   "exports": {
     ".": {
       "import": {
@@ -34,38 +49,22 @@
       "import": "./dist/v2/tui.mjs"
     }
   },
+  "bugs": "https://github.com/ChiR24/opencode-tps-meter/issues",
+  "description": "Live tokens-per-second meter for OpenCode (v1 and v2)",
   "files": [
     "dist",
     "README.md",
     "LICENSE"
   ],
-  "scripts": {
-    "build": "bun run build.ts",
-    "test": "bun test",
-    "typecheck": "tsc --noEmit",
-    "prepublishOnly": "bun run build",
-    "typecheck:bench": "tsc -p bench/tsconfig.json",
-    "bench": "bun bench/hotpath.ts && bun bench/publish.ts && bun bench/profile.ts && bun bench/memory.ts && bun bench/v1path.ts"
-  },
-  "repository": {
-    "type": "git",
-    "url": "https://github.com/ChiR24/opencode-tps-meter.git"
-  },
   "homepage": "https://github.com/ChiR24/opencode-tps-meter#readme",
-  "bugs": "https://github.com/ChiR24/opencode-tps-meter/issues",
-  "devDependencies": {
-    "@opencode-ai/plugin": "^1.15.13",
-    "@opentui/core": "^0.3.0",
-    "@opentui/solid": "^0.3.0",
-    "solid-js": "1.9.12",
-    "typescript": "^5.0.0",
-    "@types/node": "^20.0.0"
-  },
-  "peerDependencies": {
-    "@opencode-ai/plugin": ">=1.15.13",
-    "@opentui/solid": "*",
-    "solid-js": ">=1.9.0"
-  },
+  "keywords": [
+    "opencode",
+    "opencode-plugin",
+    "opencode2",
+    "ai",
+    "tokens"
+  ],
+  "license": "MIT",
   "peerDependenciesMeta": {
     "@opencode-ai/plugin": {
       "optional": true
@@ -77,12 +76,14 @@
       "optional": true
     }
   },
-  "keywords": [
-    "opencode",
-    "opencode-plugin",
-    "opencode2",
-    "ai",
-    "tokens"
-  ],
-  "license": "MIT"
+  "scripts": {
+    "build": "bun run build.ts",
+    "test": "bun test",
+    "typecheck": "tsc --noEmit",
+    "prepublishOnly": "bun run build",
+    "typecheck:bench": "tsc -p bench/tsconfig.json",
+    "bench": "bun bench/hotpath.ts && bun bench/publish.ts && bun bench/profile.ts && bun bench/memory.ts && bun bench/v1path.ts"
+  },
+  "type": "module",
+  "types": "./dist/index.d.ts"
 }

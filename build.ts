@@ -97,7 +97,9 @@ async function build(): Promise<void> {
   console.log("✓ Created dist/package.json with type: commonjs");
 
   // Generate type declarations using tsc
-  const tscProcess = Bun.spawn(["bunx", "tsc", "--emitDeclarationOnly", "--declaration", "--outDir", "dist"], {
+  // Use the running Bun binary instead of relying on a `bunx` shim: the Windows
+  // install of Bun only ships bun.exe, so `bunx` is not on PATH there.
+  const tscProcess = Bun.spawn([process.execPath, "x", "tsc", "--emitDeclarationOnly", "--declaration", "--outDir", "dist"], {
     cwd: import.meta.dir,
     stdout: "inherit",
     stderr: "inherit",
